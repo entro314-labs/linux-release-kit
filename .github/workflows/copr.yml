@@ -114,7 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
-          if ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
+          if ! [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
             echo "::error::'$TAG' is not a semver release tag — pass the tag input explicitly when not running on a tag push"
             exit 1
           fi
@@ -179,7 +179,7 @@ jobs:
               *) echo "::error::Unsupported architecture '$ARCH' (allowed: x86_64, aarch64)"; exit 1 ;;
             esac
             ASSET="${PRODUCT}-${RPM_VERSION}-1.${ARCH}.rpm"
-            if ! printf '%s\n' "$AVAILABLE" | grep -qx -- "$ASSET"; then
+            if ! grep -Fxq -- "$ASSET" <<<"$AVAILABLE"; then
               echo "::warning::No ${ASSET} on ${REPO}@${TAG} — dropping ${ARCH} from the COPR package"
               continue
             fi
@@ -335,7 +335,7 @@ jobs:
             echo "::warning::COPR_API_CONFIG not set — the SRPM was rendered and test-built but not submitted. Paste the config from https://copr.fedorainfracloud.org/api/ into the secret to publish."
             exit 0
           fi
-          if ! printf '%s' "$COPR_API_CONFIG" | grep -q '^\[copr-cli\]'; then
+          if ! grep -q '^\[copr-cli\]' <<<"$COPR_API_CONFIG"; then
             echo "::error::COPR_API_CONFIG does not look like a copr-cli config file (expected a [copr-cli] section with login/username/token)"
             exit 1
           fi

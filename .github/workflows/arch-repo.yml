@@ -154,13 +154,13 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
-          if ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
+          if ! [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
             echo "::error::'$TAG' is not a semver release tag — pass the tag input explicitly when not running on a tag push"
             exit 1
           fi
-          printf '%s' "$REPO_NAME" | grep -Eq '^[a-z0-9][a-z0-9._-]*$' \
+          [[ "$REPO_NAME" =~ ^[a-z0-9][a-z0-9._-]*$ ]] \
             || { echo "::error::repo_name '$REPO_NAME' is not a valid pacman repository name (lowercase, no spaces)"; exit 1; }
-          printf '%s' "$KEEP" | grep -Eq '^[0-9]+$' \
+          [[ "$KEEP" =~ ^[0-9]+$ ]] \
             || { echo "::error::keep must be a non-negative integer, got '$KEEP'"; exit 1; }
           VERSION="${TAG#v}"
           # Must match the arch step in release.yml: hyphens DELETED, so a
@@ -209,7 +209,7 @@ jobs:
               *) echo "::error::Unsupported architecture '$ARCH' (allowed: x86_64, aarch64)"; exit 1 ;;
             esac
             ASSET="${PRODUCT}-${PKGVER}-1-${ARCH}.pkg.tar.zst"
-            if ! printf '%s\n' "$AVAILABLE" | grep -qx -- "$ASSET"; then
+            if ! grep -Fxq -- "$ASSET" <<<"$AVAILABLE"; then
               echo "::warning::No ${ASSET} on ${REPO}@${TAG} — dropping ${ARCH} from the pacman repo update"
               continue
             fi
@@ -219,7 +219,7 @@ jobs:
             ( cd "$PKGS" && awk -v a="$ASSET" '$2 == a' SHA256SUMS | sha256sum -c - ) \
               || { echo "::error::${ASSET} does not match the release's SHA256SUMS"; exit 1; }
             # The detached signature release.yml uploaded, when signing is on.
-            if printf '%s\n' "$AVAILABLE" | grep -qx -- "${ASSET}.sig"; then
+            if grep -Fxq -- "${ASSET}.sig" <<<"$AVAILABLE"; then
               gh release download "$TAG" --repo "$REPO" --pattern "${ASSET}.sig" --dir "$PKGS" --clobber
             fi
             FOUND="${FOUND} ${ARCH}"
@@ -257,7 +257,7 @@ jobs:
             exit 0
           fi
           KEY_FILE="${RUNNER_TEMP}/linux-signing.asc"
-          if printf '%s' "$LINUX_GPG_PRIVATE_KEY" | grep -q 'BEGIN PGP PRIVATE KEY'; then
+          if [[ "$LINUX_GPG_PRIVATE_KEY" == *'BEGIN PGP PRIVATE KEY'* ]]; then
             printf '%s\n' "$LINUX_GPG_PRIVATE_KEY" > "$KEY_FILE"
           else
             printf '%s' "$LINUX_GPG_PRIVATE_KEY" | base64 --decode > "$KEY_FILE"
@@ -465,7 +465,7 @@ jobs:
           # nfpm archlinux depends names actually exist in Arch. Containers
           # are x86_64; an aarch64-only update skips the install (its
           # database entry was still written and is listed below).
-          if printf '%s' "$FOUND_ARCHES" | grep -q 'x86_64'; then
+          if [[ "$FOUND_ARCHES" == *'x86_64'* ]]; then
             docker run --rm -v "${STAGE}:/stage:ro" archlinux:base bash -euo pipefail -c "
               printf '[%s]\nSigLevel = Never\nServer = file:///stage/\$arch\n' '${REPO_NAME}' >> /etc/pacman.conf
               pacman -Sy --noconfirm >/dev/null

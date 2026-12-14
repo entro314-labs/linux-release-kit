@@ -289,7 +289,7 @@ jobs:
           else
             VERSION="${GITHUB_REF#refs/tags/}"
           fi
-          if ! printf '%s' "$VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
+          if ! [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
             echo "::error::Version '$VERSION' is not a valid semver tag (expected vX.Y.Z[-suffix])"
             exit 1
           fi
@@ -424,13 +424,13 @@ jobs:
               || { echo "::error::Unknown target '$t' in targets input (allowed: linux-x86_64, linux-aarch64)"; exit 1; }
           done
           for t in $BUILD_LIST; do
-            printf '%s\n' "$TARGET_LIST" | grep -qx -- "$t" \
+            grep -Fxq -- "$t" <<<"$TARGET_LIST" \
               || { echo "::error::build_targets entry '$t' is not in this app's targets set"; exit 1; }
           done
           FORMAT_LIST=$(norm "$FORMATS")
           [ -n "$FORMAT_LIST" ] || { echo "::error::formats input resolved to an empty set"; exit 1; }
           for f in $FORMAT_LIST; do
-            printf '%s\n' deb rpm appimage arch | grep -qx -- "$f" \
+            [[ "$f" == deb || "$f" == rpm || "$f" == appimage || "$f" == arch ]] \
               || { echo "::error::Unknown format '$f' (allowed: deb, rpm, appimage, arch)"; exit 1; }
           done
           FORMATS_CSV=$(printf '%s\n' "$FORMAT_LIST" | paste -sd, -)
@@ -679,9 +679,9 @@ jobs:
           KEY_FILE="${RUNNER_TEMP}/linux-signing.asc"
           # Accept the armored key directly or base64-wrapped (people reach for
           # base64 even though the secrets UI preserves the armor).
-          if printf '%s' "$LINUX_GPG_PRIVATE_KEY" | grep -q 'BEGIN PGP PRIVATE KEY'; then
+          if [[ "$LINUX_GPG_PRIVATE_KEY" == *'BEGIN PGP PRIVATE KEY'* ]]; then
             printf '%s\n' "$LINUX_GPG_PRIVATE_KEY" > "$KEY_FILE"
-          elif printf '%s' "$LINUX_GPG_PRIVATE_KEY" | base64 --decode 2>/dev/null | grep -q 'BEGIN PGP PRIVATE KEY'; then
+          elif printf '%s' "$LINUX_GPG_PRIVATE_KEY" | base64 --decode 2>/dev/null | grep -a 'BEGIN PGP PRIVATE KEY' >/dev/null; then
             printf '%s' "$LINUX_GPG_PRIVATE_KEY" | base64 --decode > "$KEY_FILE"
           else
             echo "::error::LINUX_GPG_PRIVATE_KEY is neither an ASCII-armored private key nor base64 of one. Export it with 'gpg --armor --export-secret-keys <KEY_ID>'."
@@ -774,8 +774,8 @@ jobs:
           [ -x "$BIN" ] || chmod +x "$BIN"
           DESC=$(file -b "$BIN")
           case "$RK_ARCH" in
-            x86_64)  printf '%s' "$DESC" | grep -q 'x86-64' ;;
-            aarch64) printf '%s' "$DESC" | grep -qi 'aarch64' ;;
+            x86_64)  [[ "$DESC" == *'x86-64'* ]] ;;
+            aarch64) grep -qi 'aarch64' <<<"$DESC" ;;
           esac || {
             echo "::error::${BIN} is not a ${RK_ARCH} ELF binary: ${DESC}"
             exit 1
@@ -908,7 +908,7 @@ jobs:
             # We ran rpmsign ourselves, so a signature that does not verify
             # against our own key is a pipeline bug — hard error.
             CHECK="$(rpm --dbpath "$RPMDB" -Kv "$OUT" 2>&1 || true)"
-            if ! rpm --dbpath "$RPMDB" -K "$OUT" | grep -qi 'signatures OK'; then
+            if ! RESULT="$(rpm --dbpath "$RPMDB" -K "$OUT")" || ! grep -qi 'signatures OK' <<<"$RESULT"; then
               echo "::error::$(basename "$OUT") did not verify against ${KEY_ID}"
               printf '%s\n' "$CHECK"
               exit 1
@@ -1087,7 +1087,7 @@ jobs:
             # appimagetool already aborts the build when signing fails ("Signing
             # failed, aborting"); this catches signing that "succeeded" against nothing.
             # Advisory: AppImage never validates its own signature at run time.
-            if "$OUTPUT" --appimage-signature 2>/dev/null | grep -q 'PGP SIGNATURE'; then
+            if "$OUTPUT" --appimage-signature 2>/dev/null | grep -a 'PGP SIGNATURE' >/dev/null; then
               echo "AppImage carries an embedded signature (key ${KEY_ID})."
             else
               echo "::warning::$(basename "$OUTPUT") has no readable embedded signature. Publish the key fingerprint ${KEY_ID} over TLS so users can check it with the AppImage validate tool."
@@ -1208,10 +1208,7 @@ jobs:
 
       - name: Install Syft
         id: syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
-        with:
-          # The action's default (1.51.1) predates the fix for GHSA-mw2c-m758-9v5q.
-          syft-version: v1.52.0
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
       # A source-level SBOM (every locked dependency Syft recognises —
       # Cargo.lock, go.sum, package-lock.json, …) in both formats scanners
@@ -1227,6 +1224,7 @@ jobs:
           set -euo pipefail
           SBOM="${RUNNER_TEMP}/sbom"
           mkdir -p "$SBOM"
+          "$SYFT" version
           "$SYFT" scan dir:. --source-name "$PRODUCT" --source-version "$BARE" \
             -o "spdx-json=${SBOM}/${PRODUCT}_${BARE}.spdx.json" \
             -o "cyclonedx-json=${SBOM}/${PRODUCT}_${BARE}.cdx.json"
@@ -1245,7 +1243,7 @@ jobs:
             exit 0
           fi
           KEY_FILE="${RUNNER_TEMP}/linux-signing.asc"
-          if printf '%s' "$LINUX_GPG_PRIVATE_KEY" | grep -q 'BEGIN PGP PRIVATE KEY'; then
+          if [[ "$LINUX_GPG_PRIVATE_KEY" == *'BEGIN PGP PRIVATE KEY'* ]]; then
             printf '%s\n' "$LINUX_GPG_PRIVATE_KEY" > "$KEY_FILE"
           else
             printf '%s' "$LINUX_GPG_PRIVATE_KEY" | base64 --decode > "$KEY_FILE"
