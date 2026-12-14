@@ -635,7 +635,7 @@ jobs:
         # `stable` branch is rebuilt on every Rust release, so a commit pinned
         # from it drops out of the repository's history within weeks — still
         # fetchable by hash, but no longer provably the action's own code.
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
