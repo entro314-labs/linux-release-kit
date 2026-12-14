@@ -263,6 +263,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      sha: ${{ steps.resolved.outputs.SHA }}
       version: ${{ steps.resolved.outputs.VERSION }}
       bare: ${{ steps.resolved.outputs.BARE }}
       prerelease: ${{ steps.resolved.outputs.PRERELEASE }}
@@ -277,7 +278,7 @@ jobs:
         with:
           # A dispatch retry names the tag; without this it would build whatever the
           # default branch is at retry time and attach that beside the tag's assets.
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ format('refs/tags/{0}', inputs.tag || github.ref_name) }}
           persist-credentials: false
 
       - name: Resolve version
@@ -292,6 +293,8 @@ jobs:
             echo "::error::Version '$VERSION' is not a valid semver tag (expected vX.Y.Z[-suffix])"
             exit 1
           fi
+          [[ "$(git rev-parse "refs/tags/$VERSION^{commit}")" == "$(git rev-parse HEAD)" ]] || exit 1
+          echo "SHA=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           BARE="${VERSION#v}"
           echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
           echo "BARE=$BARE" >> "$GITHUB_OUTPUT"
@@ -392,6 +395,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.MATRIX }}
       targets: ${{ steps.plan.outputs.TARGETS }}
       formats: ${{ steps.plan.outputs.FORMATS }}
+      expected: ${{ steps.assets.outputs.result }}
     env:
       TARGETS: ${{ inputs.targets }}
       BUILD_TARGETS: ${{ inputs.build_targets }}
@@ -439,6 +443,48 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Building: $(printf '%s\n' "$BUILD_LIST" | paste -sd, -) (shipping set: $(printf '%s\n' "$TARGET_LIST" | paste -sd, -)); formats: $FORMATS_CSV"
 
+      - name: Plan release assets
+        id: assets
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          BARE: ${{ needs.preflight.outputs.bare }}
+          PRODUCT: ${{ inputs.product_name }}
+          TARGETS: ${{ steps.plan.outputs.TARGETS }}
+          FORMATS: ${{ steps.plan.outputs.FORMATS }}
+          SIGNING: ${{ needs.preflight.outputs.signing }}
+          ZSYNC: ${{ inputs.appimage_update_info != '' }}
+        with:
+          script: |
+            const { BARE, PRODUCT, TARGETS, FORMATS, SIGNING, ZSYNC } = process.env;
+            const legs = {
+              'linux-x86_64':  { arch: 'x86_64',  deb: 'amd64', rpm: 'x86_64' },
+              'linux-aarch64': { arch: 'aarch64', deb: 'arm64', rpm: 'aarch64' },
+            };
+            // '.' as GitHub stores it — see "Package .rpm".
+            const rpmVersion = BARE.replace(/-/g, '.');
+            const archPkgver = BARE.replace(/-/g, '');
+            const expected = [];
+            for (const t of TARGETS.split(',')) {
+              const leg = legs[t];
+              for (const f of FORMATS.split(',')) {
+                if (f === 'deb') expected.push(`${PRODUCT}_${BARE}_${leg.deb}.deb`);
+                if (f === 'rpm') expected.push(`${PRODUCT}-${rpmVersion}-1.${leg.rpm}.rpm`);
+                if (f === 'appimage') {
+                  expected.push(`${PRODUCT}_${BARE}_${leg.arch}.AppImage`);
+                  if (ZSYNC === 'true') expected.push(`${PRODUCT}_${BARE}_${leg.arch}.AppImage.zsync`);
+                }
+                if (f === 'arch') {
+                  expected.push(`${PRODUCT}-${archPkgver}-1-${leg.arch}.pkg.tar.zst`);
+                  if (SIGNING === 'true') expected.push(`${PRODUCT}-${archPkgver}-1-${leg.arch}.pkg.tar.zst.sig`);
+                }
+              }
+            }
+            expected.push(`${PRODUCT}_${BARE}.spdx.json`, `${PRODUCT}_${BARE}.cdx.json`);
+            expected.push('SHA256SUMS');
+            if (SIGNING === 'true') expected.push('SHA256SUMS.asc');
+
+            return expected;
+
   create-release:
     needs: preflight
     runs-on: ubuntu-latest
@@ -452,7 +498,7 @@ jobs:
         with:
           # A dispatch retry names the tag; without this it would build whatever the
           # default branch is at retry time and attach that beside the tag's assets.
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.preflight.outputs.sha }}
           persist-credentials: false
 
       # The release body IS the tag's CHANGELOG section — it is what users read
@@ -491,13 +537,16 @@ jobs:
           APP_NAME: ${{ inputs.app_display_name }}
           REL_OWNER: ${{ needs.preflight.outputs.releases_owner }}
           REL_NAME: ${{ needs.preflight.outputs.releases_name }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
           NOTES_FILE: ${{ steps.notes.outputs.file }}
         with:
           github-token: ${{ inputs.releases_repo != '' && secrets.RELEASES_TOKEN || secrets.GITHUB_TOKEN }}
           script: |
             const { readFileSync } = require('node:fs');
             const { VERSION, PRERELEASE, APP_NAME, REL_OWNER, REL_NAME, NOTES_FILE } = process.env;
-            const body = readFileSync(NOTES_FILE, 'utf8').trim();
+            const marker = `<!-- release-source ${process.env.SOURCE_REPO}@${process.env.SOURCE_SHA} -->`;
+            const body = readFileSync(NOTES_FILE, 'utf8').trim() + '\n\n' + marker;
             const prerelease = PRERELEASE === 'true';
             const releases = await github.paginate(github.rest.repos.listReleases, {
               owner: REL_OWNER, repo: REL_NAME, per_page: 100,
@@ -506,6 +555,9 @@ jobs:
             if (existing && !existing.draft) {
               core.setFailed(`A published release for ${VERSION} already exists on ${REL_OWNER}/${REL_NAME} — bump the version (or delete that release) instead of re-releasing the tag.`);
               return;
+            }
+            if (existing && !existing.body?.endsWith(marker)) {
+              throw new Error('Unverified or changed draft source. Inspect the old draft, discard it and rebuild all targets.');
             }
             if (existing) {
               core.info(`Reusing draft release ${existing.id} for ${VERSION} (retry run) — refreshing title/notes.`);
@@ -551,7 +603,7 @@ jobs:
         with:
           # A dispatch retry names the tag; without this it would build whatever the
           # default branch is at retry time and attach that beside the tag's assets.
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.preflight.outputs.sha }}
           persist-credentials: false
 
       # Plain apt-get, NOT a caching action: on a real release's arm64 leg a
@@ -1139,7 +1191,10 @@ jobs:
   # is present. This is the only integrity check a standalone .deb gets, and
   # what the AUR and COPR recipes pin their checksums against.
   checksums:
-    needs: [preflight, build]
+    needs: [preflight, plan, build]
+    outputs:
+      key_hash: ${{ steps.sums.outputs.key_hash }}
+      key_digest: ${{ steps.sums.outputs.key_digest }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -1148,7 +1203,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The SBOM describes the tagged source, same ref the legs built.
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.preflight.outputs.sha }}
           persist-credentials: false
 
       - name: Install Syft
@@ -1207,7 +1262,9 @@ jobs:
           echo "key_id=$KEY_ID" >> "$GITHUB_OUTPUT"
 
       - name: Generate, sign and upload SHA256SUMS
+        id: sums
         env:
+          EXPECTED: ${{ needs.plan.outputs.expected }}
           GH_TOKEN: ${{ inputs.releases_repo != '' && secrets.RELEASES_TOKEN || github.token }}
           REPO: ${{ needs.preflight.outputs.releases_owner }}/${{ needs.preflight.outputs.releases_name }}
           TAG: ${{ needs.preflight.outputs.version }}
@@ -1219,6 +1276,18 @@ jobs:
           WORK="${RUNNER_TEMP}/sums"
           mkdir -p "$WORK" && cd "$WORK"
           gh release download "$TAG" --repo "$REPO" --dir . --clobber
+          # A subset retry may retain other planned legs, never unrelated assets.
+          python3 - <<'PY'
+          import json, os, sys
+          expected = set(json.loads(os.environ['EXPECTED']))
+          if os.environ['SIGNING'] == 'true':
+              expected.add(os.environ['KEY_ID'] + '.asc')
+          actual = set(os.listdir('.'))
+          unexpected = actual - expected
+          missing = {n for n in expected - actual if not n.endswith(('.asc', '.spdx.json', '.cdx.json')) and n != 'SHA256SUMS'}
+          if unexpected or missing:
+              sys.exit(f'::error::Unexpected assets {sorted(unexpected)}, missing packages {sorted(missing)}')
+          PY
           # A retry run's draft already carries the previous attempt's sums.
           rm -f SHA256SUMS SHA256SUMS.asc ./*.asc
           # This run's SBOMs replace any a previous attempt uploaded.
@@ -1236,6 +1305,9 @@ jobs:
             # --import` and `gpg --verify` instructions can point at a URL
             # that moves with the release.
             gpg --armor --export "$KEY_ID" > "${KEY_ID}.asc"
+            test -s "${KEY_ID}.asc"
+            echo "key_hash=$(printf '%s' "${KEY_ID}.asc" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+            echo "key_digest=$(sha256sum "${KEY_ID}.asc" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
             UPLOAD="${UPLOAD} SHA256SUMS.asc ${KEY_ID}.asc"
           fi
           # shellcheck disable=SC2086
@@ -1305,6 +1377,8 @@ jobs:
   # upload, and an asset re-uploaded (by a retried leg) after the checksums
   # job ran, which would otherwise publish a SHA256SUMS the file fails.
   verify-release:
+    outputs:
+      snapshot: ${{ steps.verify.outputs.snapshot }}
     needs: [preflight, plan, create-release, build, checksums, attest]
     # attest is a need only so its outcome can go on the summary: it may fail
     # (a plan limit, see that job) and verification must still run and say
@@ -1328,45 +1402,22 @@ jobs:
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           REL_OWNER: ${{ needs.preflight.outputs.releases_owner }}
           REL_NAME: ${{ needs.preflight.outputs.releases_name }}
-          BARE: ${{ needs.preflight.outputs.bare }}
-          PRODUCT: ${{ inputs.product_name }}
-          TARGETS: ${{ needs.plan.outputs.targets }}
-          FORMATS: ${{ needs.plan.outputs.formats }}
+          EXPECTED: ${{ needs.plan.outputs.expected }}
           SIGNING: ${{ needs.preflight.outputs.signing }}
-          ZSYNC: ${{ inputs.appimage_update_info != '' }}
+          KEY_HASH: ${{ needs.checksums.outputs.key_hash }}
+          KEY_DIGEST: ${{ needs.checksums.outputs.key_digest }}
         with:
           github-token: ${{ inputs.releases_repo != '' && secrets.RELEASES_TOKEN || secrets.GITHUB_TOKEN }}
           script: |
-            const { RELEASE_ID, REL_OWNER, REL_NAME, BARE, PRODUCT, TARGETS, FORMATS, SIGNING, ZSYNC } = process.env;
+            const { RELEASE_ID, REL_OWNER, REL_NAME, SIGNING } = process.env;
             const owner = REL_OWNER;
             const repo = REL_NAME;
             const release_id = Number(RELEASE_ID);
-            const legs = {
-              'linux-x86_64':  { arch: 'x86_64',  deb: 'amd64', rpm: 'x86_64' },
-              'linux-aarch64': { arch: 'aarch64', deb: 'arm64', rpm: 'aarch64' },
-            };
-            // '.' as GitHub stores it — see "Package .rpm".
-            const rpmVersion = BARE.replace(/-/g, '.');
-            const archPkgver = BARE.replace(/-/g, '');
-            const expected = [];
-            for (const t of TARGETS.split(',')) {
-              const leg = legs[t];
-              for (const f of FORMATS.split(',')) {
-                if (f === 'deb') expected.push(`${PRODUCT}_${BARE}_${leg.deb}.deb`);
-                if (f === 'rpm') expected.push(`${PRODUCT}-${rpmVersion}-1.${leg.rpm}.rpm`);
-                if (f === 'appimage') {
-                  expected.push(`${PRODUCT}_${BARE}_${leg.arch}.AppImage`);
-                  if (ZSYNC === 'true') expected.push(`${PRODUCT}_${BARE}_${leg.arch}.AppImage.zsync`);
-                }
-                if (f === 'arch') {
-                  expected.push(`${PRODUCT}-${archPkgver}-1-${leg.arch}.pkg.tar.zst`);
-                  if (SIGNING === 'true') expected.push(`${PRODUCT}-${archPkgver}-1-${leg.arch}.pkg.tar.zst.sig`);
-                }
-              }
-            }
-            expected.push(`${PRODUCT}_${BARE}.spdx.json`, `${PRODUCT}_${BARE}.cdx.json`);
-            expected.push('SHA256SUMS');
-            if (SIGNING === 'true') expected.push('SHA256SUMS.asc');
+            const expected = JSON.parse(process.env.EXPECTED);
+            const { createHash } = require('node:crypto');
+            const hash = value => createHash('sha256').update(value).digest('hex');
+            const planned = name => expected.includes(name) ||
+              (SIGNING === 'true' && name.endsWith('.asc') && hash(name) === process.env.KEY_HASH);
 
             // The checksums job sums every asset except SHA256SUMS itself and
             // the *.asc files it uploads alongside (the signature and the
@@ -1400,6 +1451,12 @@ jobs:
 
               checks.push({ name: 'still a draft', ok: release.draft === true,
                 detail: release.draft ? 'ok' : 'the release was published while this run was verifying it' });
+              add('only planned assets', assets.map(a => a.name).filter(n => !planned(n)), 'unexpected');
+              if (SIGNING === 'true') {
+                const keys = assets.filter(a => hash(a.name) === process.env.KEY_HASH);
+                checks.push({ name: 'signing key', ok: keys.length === 1 && keys[0].digest === 'sha256:' + process.env.KEY_DIGEST,
+                  detail: 'expected the public key exported by the signing job' });
+              }
               add('expected assets present', expected.filter((n) => !byName.has(n)), 'missing');
               add('no empty assets', assets.filter((a) => !(Number.isSafeInteger(a.size) && a.size > 0)).map((a) => a.name), 'size 0');
               add('GitHub sha256 digest present',
@@ -1430,7 +1487,7 @@ jobs:
             for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
               result = await check();
               const failing = result.checks.filter((c) => !c.ok);
-              if (!failing.length) break;
+              if (!failing.length || failing.some(c => c.name === 'only planned assets')) break;
               if (attempt < ATTEMPTS) {
                 core.info(`Attempt ${attempt}/${ATTEMPTS}: ${failing.map((c) => c.name).join('; ')} — re-reading in 5 s`);
                 await new Promise((r) => setTimeout(r, 5000));
@@ -1438,6 +1495,7 @@ jobs:
             }
             const { release, checks } = result;
             // Outputs first: the summary step reads them even when this fails.
+            core.setOutput('snapshot', hash(JSON.stringify(release.assets.map(a => [a.name, a.id, a.size, a.digest]).sort())));
             core.setOutput('asset_count', String(release.assets.length));
             core.setOutput('html_url', release.html_url);
             core.setOutput('checks', JSON.stringify(checks.map((c) => ({
@@ -1485,16 +1543,35 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish-release:
+    concurrency:
+      group: release-publish-${{ needs.preflight.outputs.releases_owner }}/${{ needs.preflight.outputs.releases_name }}
+      queue: max
+      cancel-in-progress: false
     needs: [preflight, plan, create-release, verify-release, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
     steps:
+      - name: Recheck source tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ${{ github.repository }}
+          ref: ${{ format('refs/tags/{0}', needs.preflight.outputs.version) }}
+      - name: Compare tagged commit
+        env:
+          SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]] || { echo "::error::Source tag changed"; exit 1; }
+
       - name: Publish release
         id: publish
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          SNAPSHOT: ${{ needs.verify-release.outputs.snapshot }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           REL_OWNER: ${{ needs.preflight.outputs.releases_owner }}
           REL_NAME: ${{ needs.preflight.outputs.releases_name }}
@@ -1503,6 +1580,15 @@ jobs:
           github-token: ${{ inputs.releases_repo != '' && secrets.RELEASES_TOKEN || secrets.GITHUB_TOKEN }}
           script: |
             const owner = process.env.REL_OWNER, repo = process.env.REL_NAME;
+            const { data: draft } = await github.rest.repos.getRelease({ owner, repo, release_id: Number(process.env.RELEASE_ID) });
+            const marker = `<!-- release-source ${process.env.SOURCE_REPO}@${process.env.SOURCE_SHA} -->`;
+            if (!draft.draft || !draft.body?.endsWith(marker) ||
+                (draft.tag_name !== process.env.VERSION && !draft.tag_name?.startsWith('untagged-'))) {
+              throw new Error('Draft identity or source changed since verification.');
+            }
+            const snapshot = require('node:crypto').createHash('sha256').update(JSON.stringify(draft.assets.map(a => [a.name, a.id, a.size, a.digest]).sort())).digest('hex');
+            if (snapshot !== process.env.SNAPSHOT) throw new Error('Draft assets changed since verification.');
+            const body = draft.body.slice(0, -marker.length).trimEnd();
             // GitHub's default make_latest is "the release published most
             // recently", not the highest version. `releases/latest` is what the
             // AppImage zsync update info and the Nix template follow, so a
@@ -1540,7 +1626,8 @@ jobs:
               try {
                 const { data: current } = await github.rest.repos.getLatestRelease({ owner, repo });
                 const theirs = parse(current.tag_name);
-                if (mine && theirs && compare(mine, theirs) < 0) {
+                if (!mine || !theirs) throw new Error('Cannot compare release tags');
+                if (compare(mine, theirs) < 0) {
                   makeLatest = 'false';
                   core.warning(`${process.env.VERSION} is below the current latest ${current.tag_name}; publishing without taking releases/latest`);
                 }
@@ -1550,7 +1637,7 @@ jobs:
             }
             await github.rest.repos.updateRelease({
               owner, repo, release_id: Number(process.env.RELEASE_ID),
-              draft: false, make_latest: makeLatest,
+              draft: false, body, make_latest: makeLatest,
             });
 
       # Now that the release is public, SHA256SUMS must resolve for an

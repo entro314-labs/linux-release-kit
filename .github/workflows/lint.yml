@@ -22,11 +22,12 @@ jobs:
       # Type-checks expressions and runs shellcheck over every `run:` block. The templates
       # live outside .github/workflows so they never run in this repository, and given
       # any file actionlint lints only what it is given: list every workflow and template.
+      # actionlint 1.7.12 predates GitHub concurrency.queue. Ignore only that diagnostic.
       - name: actionlint
         uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
         with:
           args: >-
-            -color
+            -color -ignore unexpected.key..queue..for..concurrency..section
             .github/workflows/arch-repo.yml
             .github/workflows/aur.yml
             .github/workflows/copr.yml

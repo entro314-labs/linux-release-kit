@@ -443,3 +443,12 @@ fixes that had landed in one kit and not the other.
 ## License
 
 [MIT](LICENSE)
+
+## Retrying a release
+
+Use one caller repository per release destination. GitHub concurrency groups are
+repository-local. Route all writers for a shared destination through that caller.
+Publication queues by destination and checks the source tag again before publishing.
+A reused draft must retain the source repository and commit marker in its notes.
+For an older or mismatched draft, inspect its contents and rebuild all targets in a
+fresh draft. Keep only the formats, architectures and signing key in the selected plan.
