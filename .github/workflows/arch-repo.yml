@@ -29,7 +29,17 @@
 #      SigLevel = Optional TrustAll        # see docs/SIGNING.md for Required
 #      Server = https://<owner>.github.io/<repo>/$arch
 #
-# GRACEFUL DEGRADATION: no ARCH_REPO_TOKEN, or `dry_run: true`, still stages
+# OR IN AN R2 BUCKET: a git repository keeps every package ever published, and
+# compressed packages do not delta, so its history grows by the full size of
+# every release (one suite reached 6 GB in three months). Set `r2_bucket`
+# instead of `pages_repo` to keep the same tree in a Cloudflare R2 bucket with
+# a custom domain: nothing superseded is retained beyond `keep`, and there is
+# no 1 GB site limit. Setup: a bucket, a public custom domain on it, and an
+# object read & write token scoped to that bucket, added to each app repo as
+# R2_ENDPOINT, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY. Every other
+# publisher into the bucket must take the same lock (see lock_bucket).
+#
+# GRACEFUL DEGRADATION: no ARCH_REPO_TOKEN (or R2 credentials), or `dry_run: true`, still stages
 # the repository, runs repo-add and validates a real `pacman -S` install in
 # an Arch container, then uploads the staged tree as an artifact instead of
 # pushing. A half-configured channel (token present but the clone fails)
@@ -69,9 +79,18 @@ on:
         description: >-
           'owner/name' of the PUBLIC git repository that hosts the pacman
           repository (GitHub Pages enabled on pages_branch). Shared across
-          apps — see the one-time setup note in the header.
-        required: true
+          apps — see the one-time setup note in the header. Required unless
+          r2_bucket is set.
+        required: false
         type: string
+        default: ''
+      r2_bucket:
+        description: >-
+          Cloudflare R2 bucket that hosts the pacman repository instead of
+          pages_repo — see the header. Needs the three R2_* secrets.
+        required: false
+        type: string
+        default: ''
       pages_branch:
         description: 'Branch of pages_repo that GitHub Pages serves.'
         required: false
@@ -107,7 +126,7 @@ on:
         type: string
         default: '1'
       dry_run:
-        description: 'Stage and validate the repository but do not push to pages_repo'
+        description: 'Stage and validate the repository but do not publish it'
         required: false
         type: boolean
         default: false
@@ -116,6 +135,15 @@ on:
         description: >-
           Fine-grained PAT with Contents:RW on pages_repo. Absent =
           stage-and-validate only, with a warning.
+        required: false
+      R2_ENDPOINT:
+        description: 'https://<account id>.r2.cloudflarestorage.com, with r2_bucket'
+        required: false
+      R2_ACCESS_KEY_ID:
+        description: 'Object read & write key scoped to r2_bucket. Absent = stage-and-validate only.'
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        description: 'The secret half of R2_ACCESS_KEY_ID'
         required: false
       RELEASES_TOKEN:
         description: 'Fine-grained PAT with Contents:Read on releases_repo, when that repo is private'
@@ -151,8 +179,14 @@ jobs:
           RELEASES_REPO: ${{ inputs.releases_repo }}
           REPO_NAME: ${{ inputs.repo_name }}
           KEEP: ${{ inputs.keep }}
+          PAGES_REPO: ${{ inputs.pages_repo }}
+          R2_BUCKET: ${{ inputs.r2_bucket }}
         run: |
           set -euo pipefail
+          if [ -n "$PAGES_REPO" ] && [ -n "$R2_BUCKET" ] || [ -z "$PAGES_REPO$R2_BUCKET" ]; then
+            echo "::error::Set exactly one of pages_repo and r2_bucket"
+            exit 1
+          fi
           TAG="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
           if ! [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
             echo "::error::'$TAG' is not a semver release tag — pass the tag input explicitly when not running on a tag push"
@@ -321,6 +355,11 @@ jobs:
           KEY_ID: ${{ steps.sign.outputs.key_id }}
           LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
           DRY_RUN: ${{ inputs.dry_run }}
+          R2_BUCKET: ${{ inputs.r2_bucket }}
+          AWS_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           set -euo pipefail
           STAGE="${RUNNER_TEMP}/stage"
@@ -330,6 +369,11 @@ jobs:
           if [ "$DRY_RUN" = "true" ]; then
             PUSHING=false
             echo "::notice::dry_run — the repository will be staged and validated but not pushed."
+          elif [ -n "$R2_BUCKET" ]; then
+            if [ -z "$AWS_ENDPOINT_URL" ] || [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
+              PUSHING=false
+              echo "::warning::R2_ENDPOINT, R2_ACCESS_KEY_ID or R2_SECRET_ACCESS_KEY not set — the repository was staged and validated but not published."
+            fi
           elif [ -z "${ARCH_REPO_TOKEN:-}" ]; then
             PUSHING=false
             echo "::warning::ARCH_REPO_TOKEN not set — the repository was staged and validated but not published. Add the secret (Contents:RW on ${PAGES_REPO}) to publish."
@@ -337,9 +381,73 @@ jobs:
 
           REMOTE="https://x-access-token:${ARCH_REPO_TOKEN:-anonymous}@github.com/${PAGES_REPO}.git"
 
+          # One publisher at a time per bucket. A bucket has no push to be
+          # rejected, so two releases that both read the database and both
+          # wrote it back would lose one entry. The lock is an object only one
+          # of them can create (If-None-Match), held from reading the database
+          # to writing it. One left by a killed job is taken over after 30
+          # minutes, by a write that only succeeds on the lock that was read.
+          LOCK=.publish-lock
+          LOCK_ETAG=""
+          put_lock() {
+            local body="${RUNNER_TEMP}/lock"
+            printf '%s %s/%s\n' "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$body"
+            LOCK_ETAG="$(aws s3api put-object --bucket "$R2_BUCKET" --key "$LOCK" --body "$body" "$@" \
+              --query ETag --output text 2>"${RUNNER_TEMP}/lock.err")" && return 0
+            LOCK_ETAG=""
+            grep -qE 'PreconditionFailed|ConditionalRequestConflict|\(412\)|\(409\)' "${RUNNER_TEMP}/lock.err" && return 1
+            echo "::error::Cannot write to the R2 bucket ${R2_BUCKET}:"
+            cat "${RUNNER_TEMP}/lock.err"
+            exit 1
+          }
+          # shellcheck disable=SC2317,SC2329 # called from the EXIT trap
+          unlock_bucket() {
+            [ -n "$LOCK_ETAG" ] || return 0
+            aws s3api delete-object --bucket "$R2_BUCKET" --key "$LOCK" >/dev/null \
+              || echo "::warning::Could not remove ${LOCK} from ${R2_BUCKET}; the next publisher takes it over after 30 minutes."
+            LOCK_ETAG=""
+          }
+          lock_bucket() {
+            local etag modified
+            for _ in $(seq 1 120); do
+              if put_lock --if-none-match '*'; then
+                trap unlock_bucket EXIT
+                return 0
+              fi
+              if read -r etag modified < <(aws s3api head-object --bucket "$R2_BUCKET" --key "$LOCK" \
+                   --query '[ETag,LastModified]' --output text 2>/dev/null) \
+                 && [ $(( $(date +%s) - $(date -d "$modified" +%s) )) -gt 1800 ]; then
+                echo "::warning::Taking over a publish lock left at ${modified}"
+                if put_lock --if-match "$etag"; then
+                  trap unlock_bucket EXIT
+                  return 0
+                fi
+              fi
+              sleep $(( 10 + RANDOM % 10 ))
+            done
+            echo "::error::Another publisher has held ${LOCK} in ${R2_BUCKET} for the whole wait"
+            exit 1
+          }
+
+          # Packages first, the databases that name them next, removals last,
+          # so no reader is ever sent to a file that is not there. Package
+          # filenames carry the version and never change content.
+          push_bucket() {
+            aws s3 sync "$STAGE" "s3://${R2_BUCKET}" --only-show-errors --size-only \
+              --exclude '*' --include '*.pkg.tar.zst' --include '*.pkg.tar.zst.sig' \
+              --cache-control 'public, max-age=31536000, immutable'
+            aws s3 cp "$STAGE" "s3://${R2_BUCKET}" --recursive --only-show-errors \
+              --exclude '*.pkg.tar.zst' --exclude '*.pkg.tar.zst.sig' --exclude "$LOCK" \
+              --cache-control 'no-cache'
+            aws s3 sync "$STAGE" "s3://${R2_BUCKET}" --only-show-errors --size-only --delete --exclude "$LOCK"
+          }
+
           stage_repo() {
             rm -rf "$STAGE"
-            if [ "$PUSHING" = "true" ]; then
+            if [ -n "$R2_BUCKET" ] && [ "$PUSHING" = "true" ]; then
+              mkdir -p "$STAGE"
+              aws s3 sync "s3://${R2_BUCKET}" "$STAGE" --only-show-errors --exclude "$LOCK"
+            elif [ "$PUSHING" = "true" ]; then
               # --branch on a branch that does not exist yet fails with
               # "Remote branch … not found" — that case creates the branch.
               # Anything else (repo missing, token rejected) is a
@@ -356,7 +464,7 @@ jobs:
               fi
             else
               mkdir -p "$STAGE"
-              git -C "$STAGE" init -q -b "$PAGES_BRANCH"
+              [ -n "$R2_BUCKET" ] || git -C "$STAGE" init -q -b "$PAGES_BRANCH"
             fi
 
             for ARCH in $FOUND_ARCHES; do
@@ -436,7 +544,7 @@ jobs:
             # instead, while the cause is on screen. 950 MiB leaves room for
             # the pages build itself.
             SITE_BYTES="$(du -sb --exclude=.git "$STAGE" | cut -f1)"
-            if [ "$SITE_BYTES" -gt $((950 * 1024 * 1024)) ]; then
+            if [ -z "$R2_BUCKET" ] && [ "$SITE_BYTES" -gt $((950 * 1024 * 1024)) ]; then
               echo "::error::The staged ${PAGES_REPO} tree is $((SITE_BYTES / 1024 / 1024)) MiB; GitHub Pages will not deploy a site over 1 GB. Lower 'keep' or prune old packages before publishing."
               exit 1
             fi
@@ -457,6 +565,9 @@ jobs:
             git push origin "HEAD:${PAGES_BRANCH}"
           )
 
+          if [ -n "$R2_BUCKET" ] && [ "$PUSHING" = "true" ]; then
+            lock_bucket
+          fi
           stage_repo
 
           # Validate before anything is pushed: a real pacman syncs from the
@@ -485,6 +596,12 @@ jobs:
           done
 
           if [ "$PUSHING" != "true" ]; then
+            exit 0
+          fi
+
+          if [ -n "$R2_BUCKET" ]; then
+            push_bucket
+            echo "::notice::Published ${PKGNAME} ${PKGVER}-1 (${FOUND_ARCHES// /, }) to the '${REPO_NAME}' pacman repo in the R2 bucket ${R2_BUCKET}"
             exit 0
           fi
 

@@ -77,6 +77,8 @@ Arch users get three doors, in order of preference:
    through plain `pacman -Syu`. No AUR account, no AUR helper, and it keeps
    working when the AUR is not accepting submissions. Hosting-repo setup is
    in the [`arch-repo.yml`](.github/workflows/arch-repo.yml) header.
+   Set `r2_bucket` instead of `pages_repo` to host it in a Cloudflare R2
+   bucket, which keeps no history of superseded packages.
 2. **`pacman -U <release-url>`** — the release carries a native
    `.pkg.tar.zst` (with `arch` in `formats`), so a one-off install needs no
    repo at all and still gets dependency tracking and clean uninstall.
