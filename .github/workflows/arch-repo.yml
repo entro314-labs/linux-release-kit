@@ -429,24 +429,48 @@ jobs:
             exit 1
           }
 
+          # Every key in the bucket but the lock, sorted here. R2 does not list
+          # keys in byte order, and `aws s3 sync` walks both sides as if they
+          # were: with --delete it removes files that are on both, live ones
+          # included. So nothing here syncs; it copies and deletes what
+          # comparing two sorted lists names.
+          bucket_keys() {
+            local out
+            out="$(aws s3api list-objects-v2 --bucket "$R2_BUCKET" --query 'Contents[].[Key]' --output text)" || return 1
+            { grep -vxF -e "$LOCK" -e None <<<"$out" || true; } | LC_ALL=C sort
+          }
+
           # Packages first, the databases that name them next, removals last,
           # so no reader is ever sent to a file that is not there. Package
           # filenames carry the version and never change content.
           push_bucket() {
-            aws s3 sync "$STAGE" "s3://${R2_BUCKET}" --only-show-errors --size-only \
-              --exclude '*' --include '*.pkg.tar.zst' --include '*.pkg.tar.zst.sig' \
-              --cache-control 'public, max-age=31536000, immutable'
+            local key remote="${RUNNER_TEMP}/bucket.remote" staged="${RUNNER_TEMP}/bucket.staged"
+            bucket_keys > "$remote"
+            # -L: repo-add leaves the database signatures as symlinks.
+            ( cd "$STAGE" && find -L . -type f -printf '%P\n' ) | LC_ALL=C sort > "$staged"
+            while read -r key; do
+              case "$key" in *.pkg.tar.zst|*.pkg.tar.zst.sig) ;; *) continue ;; esac
+              aws s3 cp "$STAGE/$key" "s3://${R2_BUCKET}/$key" --only-show-errors \
+                --cache-control 'public, max-age=31536000, immutable'
+            done < <(LC_ALL=C comm -13 "$remote" "$staged")
             aws s3 cp "$STAGE" "s3://${R2_BUCKET}" --recursive --only-show-errors \
-              --exclude '*.pkg.tar.zst' --exclude '*.pkg.tar.zst.sig' --exclude "$LOCK" \
+              --exclude '*.pkg.tar.zst' --exclude '*.pkg.tar.zst.sig' \
               --cache-control 'no-cache'
-            aws s3 sync "$STAGE" "s3://${R2_BUCKET}" --only-show-errors --size-only --delete --exclude "$LOCK"
+            while read -r key; do
+              aws s3 rm "s3://${R2_BUCKET}/$key" --only-show-errors
+            done < <(LC_ALL=C comm -23 "$remote" "$staged")
+            bucket_keys > "$remote"
+            if ! diff "$staged" "$remote"; then
+              echo "::error::The bucket ${R2_BUCKET} does not hold what was published (above: < staged, > in the bucket)"
+              return 1
+            fi
           }
 
           stage_repo() {
             rm -rf "$STAGE"
             if [ -n "$R2_BUCKET" ] && [ "$PUSHING" = "true" ]; then
               mkdir -p "$STAGE"
-              aws s3 sync "s3://${R2_BUCKET}" "$STAGE" --only-show-errors --exclude "$LOCK"
+              aws s3 cp "s3://${R2_BUCKET}" "$STAGE" --recursive --only-show-errors --exclude "$LOCK"
             elif [ "$PUSHING" = "true" ]; then
               # --branch on a branch that does not exist yet fails with
               # "Remote branch … not found" — that case creates the branch.
